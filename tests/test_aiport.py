@@ -6176,12 +6176,22 @@ def _forced_keyframe(timestamp):
     return build_flv_tag(9, b"\x17\x01\x00\x00\x00" + _avcc_nalus(b"\x65"), timestamp, extended=False)
 
 
-def _forced_ffmpeg(monkeypatch, probe_errors=(), stream_errors=()):
+_FIRST_KEYFRAME = _forced_keyframe(33)
+_KEYFRAME_TAIL = _FIRST_KEYFRAME[11:]  # Everything after the FLV tag header.
+
+
+async def _wait_for_partial_keyframe(relay):
+    while relay._avc_sequence is None:
+        await asyncio.sleep(0.01)
+    assert not relay.stream_established
+
+
+def _forced_ffmpeg(monkeypatch, probe_errors=(), stream_errors=(), *, partial_first_frame=False):
     probes, streams = [], []
     video = (
         b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
         + build_flv_tag(9, bytes.fromhex("17000000000142001effe100046742001e01000168"), 0, extended=False)
-        + _forced_keyframe(33)
+        + _FIRST_KEYFRAME
     )
 
     async def launch(*args, **_kwargs):
@@ -6195,12 +6205,12 @@ def _forced_ffmpeg(monkeypatch, probe_errors=(), stream_errors=()):
         index = len(streams)
         streams.append(args)
         stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
-        if index < len(stream_errors):
-            error = stream_errors[index]
+        error = stream_errors[index] if index < len(stream_errors) else None
+        if error:
             stderr.feed_data(f"{error} {args[args.index('-i') + 1]}\nConversion failed!\n".encode())
             stdout.feed_eof()
         else:
-            stdout.feed_data(video)
+            stdout.feed_data(video[:-len(_KEYFRAME_TAIL)] if partial_first_frame and index == 0 else video)
         stderr.feed_eof()
         proc = SimpleNamespace(stdout=stdout, stderr=stderr, returncode=None)
 
@@ -6225,6 +6235,15 @@ def _forced_ffmpeg(monkeypatch, probe_errors=(), stream_errors=()):
         ("auto", ["Device creation failed: -5"], [], ["copy"], "Device creation failed"),
         ("auto", ["Unknown encoder 'h264_vaapi'"], [_AVC_REJECTION], ["copy"], "Unknown encoder"),
         ("auto", [], ["[rtsp @ 0x123] Connection refused"], ["h264_vaapi", "h264_vaapi"], None),
+        ("auto", [], ["[rtsp @ 0x123] method DESCRIBE failed: 503 Service Unavailable"],
+         ["h264_vaapi", "h264_vaapi"], None),
+        ("auto", [], ["[h264 @ 0x123] Failed setup for format vaapi: hwaccel initialisation returned error.\n"
+                      "Impossible to convert between the formats supported by the filter"],
+         ["h264_vaapi", "copy"], "Failed setup for format vaapi"),
+        ("auto", [], ["Impossible to convert between the formats supported by the filter"],
+         ["h264_vaapi", "copy"], "Impossible to convert"),
+        ("auto", [], ["Error initializing output stream 0:0 --"], ["h264_vaapi", "copy"],
+         "Error initializing output stream 0:0"),
         ("auto", [], [_ENCODER_ERROR], ["h264_vaapi", "copy"], _ENCODER_ERROR),
         ("auto", [], [_ENCODER_ERROR, _AVC_REJECTION], ["h264_vaapi", "copy"], _ENCODER_ERROR),
         ("auto", [], [_CQP_ERROR], ["h264_vaapi", "h264_vaapi"], None),
@@ -6319,14 +6338,16 @@ async def test_force_h264_transcode_late_mapping(tmp_path, monkeypatch, mac_sett
         await relay.stop()
 
 
-@pytest.mark.parametrize("outcome", ["failure", "reversal", "stop"])
-async def test_force_h264_transcode_late_probe_preserves_copy(tmp_path, monkeypatch, caplog, outcome):
+@pytest.mark.parametrize(
+    ("outcome", "partial"), [("failure", False), ("failure", True), ("reversal", False), ("stop", False)]
+)
+async def test_force_h264_transcode_late_probe_preserves_copy(tmp_path, monkeypatch, caplog, outcome, partial):
     service = _forced_service(tmp_path, monkeypatch)
     cam = PairedCameraState(device_id="020000000001", stream_url="rtsp://user:secret@192.0.2.10/main")
     service._cameras[cam.device_id] = cam
     cam.relay = relay = service._create_camera_relay(cam)
     errors = [f"{_OPTION_ERROR} {cam.stream_url}"] if outcome == "failure" else []
-    probes, streams = _forced_ffmpeg(monkeypatch, errors)
+    probes, streams = _forced_ffmpeg(monkeypatch, errors, partial_first_frame=partial)
     started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
     check = service._vaapi_probe_cache.check
 
@@ -6342,8 +6363,11 @@ async def test_force_h264_transcode_late_probe_preserves_copy(tmp_path, monkeypa
     local = relay.subscribe_local()
     try:
         async with asyncio.timeout(3):
-            assert await relay.wait_until_established()
-            assert (await local.read()).startswith(b"FLV")
+            if partial:
+                await _wait_for_partial_keyframe(relay)
+            else:
+                assert await relay.wait_until_established()
+                assert (await local.read()).startswith(b"FLV")
             proc = relay._proc
             for gate in ("gate", "gate", "gate2"):
                 service._update_camera_names([{"id": gate, "mac": cam.device_id}])
@@ -6351,6 +6375,10 @@ async def test_force_h264_transcode_late_probe_preserves_copy(tmp_path, monkeypa
             await started.wait()
             assert relay._proc is proc and proc.returncode is None
             assert not local.closed and not relay.transcoding
+            if partial:
+                proc.stdout.feed_data(_KEYFRAME_TAIL)
+                assert await relay.wait_until_established()
+                assert (await local.read()).startswith(b"FLV")
             frame = _forced_keyframe(66)
             proc.stdout.feed_data(frame)
             assert await local.read() == frame
@@ -6373,6 +6401,73 @@ async def test_force_h264_transcode_late_probe_preserves_copy(tmp_path, monkeypa
             assert relay._proc is proc and proc.returncode is None
             assert not relay.transcoding and relay.restarts == 0
             assert len(streams) == 1 and "copy" in streams[0]
+    finally:
+        await relay.stop()
+
+
+async def test_force_h264_transcode_flushed_copy_frame_does_not_verify_encoder(tmp_path, monkeypatch):
+    service = _forced_service(tmp_path, monkeypatch)
+    cam = PairedCameraState(device_id="020000000001", stream_url="rtsp://192.0.2.10/main")
+    service._cameras[cam.device_id] = cam
+    cam.relay = relay = service._create_camera_relay(cam)
+    probes, streams = _forced_ffmpeg(monkeypatch, stream_errors=[None, _ENCODER_ERROR], partial_first_frame=True)
+    monkeypatch.setattr(relay, "_local_consumers_wanted", lambda: True)
+    relay.start()
+    try:
+        async with asyncio.timeout(4):
+            await _wait_for_partial_keyframe(relay)
+            proc = relay._proc
+            terminate = proc.terminate
+
+            def flush_copy():
+                proc.stdout.feed_data(_KEYFRAME_TAIL)
+                terminate()
+
+            proc.terminate = flush_copy
+            service._update_camera_names([{"id": "gate", "mac": cam.device_id}])
+            while len(streams) < 3:
+                await asyncio.sleep(0.01)
+            assert await relay.wait_until_established()
+            assert len(probes) == 1
+            assert [args[args.index("-c:v") + 1] for args in streams] == ["copy", "h264_vaapi", "copy"]
+            assert not relay.transcoding
+    finally:
+        await relay.stop()
+
+
+@pytest.mark.parametrize(
+    ("required", "failure", "expected_codec", "cqp"),
+    [
+        (False, _ENCODER_ERROR, "copy", False),
+        (False, _CQP_ERROR, "h264_vaapi", True),
+        (False, "[rtsp @ 0x123] Connection timed out", "h264_vaapi", False),
+        (True, _ENCODER_ERROR, "h264_vaapi", False),
+    ],
+)
+async def test_force_h264_transcode_failure_on_reconnect(
+    tmp_path, monkeypatch, required, failure, expected_codec, cqp,
+):
+    service = _forced_service(tmp_path, monkeypatch)
+    cam = PairedCameraState(device_id="OTHER" if required else "GATE", stream_url="rtsp://192.0.2.10/main")
+    relay = service._create_camera_relay(cam)
+    errors = [_AVC_REJECTION] if required else []
+    probes, streams = _forced_ffmpeg(monkeypatch, stream_errors=[*errors, None, failure])
+    monkeypatch.setattr(relay, "_local_consumers_wanted", lambda: True)
+    relay.start()
+    try:
+        async with asyncio.timeout(5):
+            assert await relay.wait_until_established()
+            assert "h264_vaapi" in streams[-1]
+            relay._proc.stdout.feed_eof()
+            while len(streams) < len(errors) + 3 and not relay.unavailable:
+                await asyncio.sleep(0.01)
+            assert await relay.wait_until_established()
+            assert len(probes) == (0 if required else 1)
+            assert len(streams) == len(errors) + 3
+            assert "h264_vaapi" in streams[-2] and "-b:v" in streams[-2]
+            recovered = streams[-1]
+            assert recovered[recovered.index("-c:v") + 1] == expected_codec
+            assert ("CQP" in recovered) is cqp
     finally:
         await relay.stop()
 

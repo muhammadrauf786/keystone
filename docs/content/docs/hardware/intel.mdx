@@ -150,7 +150,9 @@ The encoder uses `ffmpeg_device` (default `/dev/dri/renderD128`). In Docker, pas
 
 ### Re-encode one camera's main stream [#force-h264-transcode]
 
-If new recordings from a paired ONVIF camera stall when seeking, you can try re-encoding its main stream from the start, even when the source is H.264. Set `force_h264_transcode` to `true` under that camera's MAC or Protect ID. The default is `false`.
+If new recordings from a paired ONVIF camera stall when seeking, you can try re-encoding its main stream from the start, even when the source is H.264. Set `force_h264_transcode` to `true` under the camera's paired MAC address. The default is `false`.
+
+You can also use the camera's Protect ID if you configure `controller.api_key` so Keystone can look up the ID for that MAC address. Without an API key, use the MAC address.
 
 ```yaml title="config.yaml"
 cameras:
